@@ -1,0 +1,2062 @@
+import discord
+from discord.ext import commands, tasks
+import random
+import asyncio
+import json
+import os
+import datetime
+import datetime as dt
+
+# ===== 地圖頻道 ID（換成你的實際 ID）=====
+DEST_CHANNELS = {
+    "斷木哨所": 1458709809724395592,
+    "哨所外圍": 1458710303637242051,
+    "中央平原": 1458746932364050474,
+    "埃瑟里亞": 1458747626735272050,
+}
+
+# ===== 地圖別名（給 !move 用）=====
+DEST_ALIASES = {
+    "哨所": "斷木哨所",
+    "外圍": "哨所外圍",
+    "平原": "中央平原",
+    "主城": "埃瑟里亞",
+    "城市": "埃瑟里亞",
+}
+
+# ===== 地圖解鎖規則（重點）=====
+UNLOCK_RULES = {
+    "哨所外圍": {
+        "unlock": "中央平原",
+        "need": 20,
+    },
+    "中央平原": {
+        "unlock": "埃瑟里亞",
+        "need": 30,
+    },
+}
+
+# ===== 解鎖用身分組 ID =====
+UNLOCK_ROLES = {
+    "中央平原": 1459142668398493878,   # 中央平原通行證
+    "埃瑟里亞": 1459145602800685124,   # 埃瑟里亞通行證
+}
+
+def ch_link(ch_id: int) -> str:
+    return f"<#{ch_id}>"
+
+
+# --- 1. 基礎設定 ---
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+bot = commands.Bot(command_prefix="!", intents=intents, case_insensitive=True)
+DATA_FILE = "players.json"
+
+# --- 2. 資料持久化 ---
+def load_data():
+    if not os.path.exists(DATA_FILE): return {}
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f: return json.load(f)
+    except: return {}
+
+def save_data(data):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+def classify_inventory(p):
+    """
+    依 ITEMS 定義的 type 分類 inventory 內容
+    """
+    inv = p.get("inventory", {})
+    tools = p.get("tools", {})  # 你 phase2 工具耐久用這個
+    gold = p.get("gold", 0)
+
+    mats, consumes, equips, others = [], [], [], []
+    tool_lines = []
+
+    # 工具（耐久）
+    # tools 結構建議： p["tools"] = {"採集剪": 12, "斧頭": 9}
+    for tool_name, dur in tools.items():
+        tool_lines.append(f"🧰 **{tool_name}**｜耐久 `{dur}`")
+
+    # 道具分類
+    for item, qty in inv.items():
+        if qty <= 0:
+            continue
+
+        meta = ITEMS.get(item, {})
+        itype = meta.get("type", None)
+
+        # ✅ 材料：生活產出、生肉系列
+        # 你也可以用 ITEMS 裡 type="material" 來更精準
+        is_meat = item.startswith("生") and "肉" in item
+        if itype == "material" or is_meat:
+            mats.append(f"• {item} ×{qty}")
+            continue
+
+        # ✅ 恢復道具
+        if itype == "consume" or any(k in meta for k in ("hp_flat", "hp_pct", "mp_pct", "ap")):
+            consumes.append(f"• {item} ×{qty}")
+            continue
+
+        # ✅ 裝備
+        if itype == "equip":
+            equips.append(f"• {item} ×{qty}")
+            continue
+
+        # ✅ 其他
+        others.append(f"• {item} ×{qty}")
+
+    return gold, mats, consumes, equips, tool_lines, others
+
+
+# =========================
+# ✅ 共用檢查工具
+# =========================
+
+def get_map_from_channel(channel_name: str, location_data: dict) -> str | None:
+    """從頻道名稱判定目前是哪張地圖（用 LOCATION_DATA 的 key 做 contains 判定）"""
+    return next((k for k in location_data.keys() if k in channel_name), None)
+
+async def fetch_player(ctx, *, need_player: bool = True):
+    data = load_data()
+    p = data.get(str(ctx.author.id))
+
+    if need_player and not p:
+        await ctx.send("❌ 你還沒有角色，請先使用 `!create` / `!創造角色`。")
+        return None, None
+
+    if p:
+        # ✅ 強制同步 max_exp（修復舊資料）
+        lvl = p.get("level", 1)
+        p["max_exp"] = exp_to_next(lvl)
+
+        gained = sync_ap(p)
+        if gained:
+            save_data(data)
+
+    return data, p
+
+def need_tool_for_life_job(life_job: str) -> str | None:
+    info = LIFE_JOBS.get(life_job)
+    return info["tool"] if info else None
+
+
+async def require_in_maps(ctx, allowed_maps: list[str]) -> str | None:
+    """
+    限制指令只能在某些地圖頻道使用
+    回傳: loc_name（成功），或 None（失敗已回覆訊息）
+    """
+    loc_name = get_map_from_channel(ctx.channel.name, LOCATION_DATA)
+    if not loc_name:
+        await ctx.send("🌍 這個頻道不是地圖頻道，無法在此使用該指令。")
+        return None
+
+    if loc_name not in allowed_maps:
+        await ctx.send(f"🚫 這裡不能使用該指令。\n請前往：**{' / '.join(allowed_maps)}**")
+        return None
+
+    return loc_name
+
+
+# --- 3. 遊戲數據 ---
+JOBS = {
+    "戰士": {"pri": "STR", "sec": "CON", "bonus": 2, "hp_m": 4, "mp_m": 2},
+    "聖騎士": {"pri": "CON", "sec": "INT", "bonus": 2, "hp_m": 6, "mp_m": 4},
+    "遊蕩者": {"pri": "DEX", "sec": "LUK", "bonus": 2, "hp_m": 3, "mp_m": 2},
+    "法師": {"pri": "INT", "sec": "DEX", "bonus": 2, "hp_m": 3, "mp_m": 6},
+    "遊俠": {"pri": "DEX", "sec": "STR", "bonus": 2, "hp_m": 3, "mp_m": 2}
+}
+
+# === 生活職業資料（Phase 2-1）===
+LIFE_JOBS = {
+    # 前端採集者
+    "採集者": {"emoji": "🌿", "tool": "採集剪"},
+    "伐木工": {"emoji": "🪓", "tool": "斧頭"},
+    "礦工": {"emoji": "⛏️", "tool": "十字鎬"},
+    "農夫": {"emoji": "🌾", "tool": "鋤頭"},
+    "釣客": {"emoji": "🎣", "tool": "釣竿"},
+
+    # 後端加工者
+    "廚師": {"emoji": "🍳", "tool": None},   # 不需要採集工具
+    "藥師": {"emoji": "🧪", "tool": None},   # 不需要採集工具
+    "工匠": {"emoji": "🛠️", "tool": None},  # 不需要採集工具（後續 craft 用）
+}
+
+# 改生活職業冷卻：7 天
+LIFE_JOB_CD_DAYS = 7
+
+def now_utc() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+def parse_dt_utc(s: str | None) -> dt.datetime | None:
+    if not s:
+        return None
+    d = dt.datetime.fromisoformat(s)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.astimezone(dt.timezone.utc)
+
+def can_change_life_job(p: dict) -> tuple[bool, int]:
+    """
+    回傳 (可否更改, 剩餘分鐘)
+    """
+    cd_until = parse_dt_utc(p.get("life_job_cd_until"))
+    if not cd_until:
+        return True, 0
+    if now_utc() >= cd_until:
+        return True, 0
+    remain_min = int((cd_until - now_utc()).total_seconds() // 60) + 1
+    return False, remain_min
+
+
+ITEMS = {
+    # ===== 藥店｜樹脂之櫃 =====
+    "藥草": {
+        "type": "consume",
+        "hp_flat": 10,
+        "desc": "基礎草藥，能止住小傷。"
+    },
+    "應急藥水": {
+        "type": "consume",
+        "hp_pct": 0.20,
+        "desc": "快速處理傷勢的藥劑。"
+    },
+    "治療藥水": {
+        "type": "consume",
+        "hp_pct": 0.50,
+        "desc": "高級藥劑，能有效治療重傷。"
+    },
+    "樹脂醒神露": {
+        "type": "consume",
+        "mp_pct": 0.15,
+        "desc": "以樹脂調製，能提振精神。"
+    },
+    "松針秘釀": {
+        "type": "consume",
+        "mp_pct": 0.35,
+        "desc": "氣味強烈的藥劑，能迅速恢復魔力。"
+    },
+
+    # ===== 食物店｜薪火食堂 =====
+    "黑麵包": {
+        "type": "consume",
+        "ap": 2,
+        "desc": "咬起來很硬，但能填飽肚子。"
+    },
+    "特製肉乾": {
+        "type": "consume",
+        "ap": 5,
+        "desc": "歐森老闆推薦的美味。"
+    },
+    "補給包": {
+        "type": "consume",
+        "ap": 7,
+        "desc": "適合長途探索使用。"
+    },
+    "薪火燉肉": {
+        "type": "consume",
+        "hp_pct": 0.10,
+        "mp_pct": 0.10,
+        "ap": 2,
+        "desc": "熱騰騰的燉肉，讓人重新振作。"
+    },
+
+    # ===== 雜貨鋪｜巡道補給 =====
+    "乾糧組": {
+        "type": "consume",
+        "ap": 3,
+        "desc": "簡單的乾糧，適合路上食用。"
+    },
+    "簡易帳篷": {
+        "type": "camp",
+        "ap": 4,
+        "desc": "可在探索區短暫休息用。"
+    }
+}
+
+ITEM_CATEGORY = {
+    # ===== 材料 =====
+    "藥草": "材料",
+    "蜂蜜": "材料",
+    "樹脂": "材料",
+    "木材": "材料",
+    "石頭": "材料",
+    "生雞肉": "材料",
+    "羽毛": "材料",
+    "果實": "材料",
+    "生豬肉": "材料",
+    "豬皮": "材料",
+    "生牛肉": "材料",
+    "牛皮": "材料",
+    "野生肉": "材料",
+    "狼牙": "材料",
+    "狼皮": "材料",
+
+    # ===== 恢復道具 =====
+    "黑麵包": "恢復",
+    "特製肉乾": "恢復",
+    "補給包": "恢復",
+    "薪火燉肉": "恢復",
+    "應急藥水": "恢復",
+    "治療藥水": "恢復",
+    "樹脂醒神露": "恢復",
+    "松針秘釀": "恢復",
+    "乾糧組": "恢復",
+
+    # ===== 探索道具 =====
+    "簡易帳篷": "探索道具",
+
+}
+
+CAT_EMOJI = {
+    "材料": "🪵",
+    "恢復": "🧪",
+	"探索道具": "🧭",
+    "裝備": "🗡️",
+    "工具": "🧰",
+    "其他": "📦",
+}
+
+
+LOCATION_DATA = {
+    "斷木哨所": {"type": "safe", "points": ["巨木之心酒館", "捷思敏藥店"]},
+    "哨所外圍": {
+        "type": "explore",
+        "mobs": [
+            {"name": "曼森雞", "lv": 1, "hp": 15, "atk": 3, "def": 0, "chance": 60, "drops": {"生雞肉": 40, "羽毛": 30, "果實": 30}, "gp_range": (1, 4)},
+            {"name": "野豬", "lv": 2, "hp": 35, "atk": 7, "def": 2, "chance": 40, "drops": {"生豬肉": 50, "豬皮": 30}, "gp_range": (3, 6)},
+            {"name": "野牛", "lv": 4, "hp": 60, "atk": 10, "def": 5, "chance": 30, "drops": {"生牛肉": 50, "牛皮": 30}, "gp_range": (4, 10)},
+            {"name": "野狼(BOSS)", "lv": 6, "hp": 120, "atk": 14, "def": 8, "chance": 10, "drops": {"野生肉": 60, "狼牙": 40, "狼皮": 30}, "gp_range": (15, 25)}
+        ],
+        "items": [("藥草", 20), ("木材", 30), ("石頭", 30)],
+        "empty_msg": ["你在林間繞了一圈，只聽到風聲。", "地上只有被踩爛的草，沒有可用的東西。", "你感覺到有東西盯著你，但什麼也沒發生。"]
+    },
+    "中央平原": {
+        "type": "explore",
+        "mobs": [
+            {"name": "野豬", "lv": 2, "hp": 40, "atk": 8, "def": 2, "chance": 45, "drops": {"生豬肉": 55, "豬皮": 30}, "gp_range": (4, 8)},
+            {"name": "平原野狼", "lv": 3, "hp": 55, "atk": 10, "def": 3, "chance": 35, "drops": {"野生肉": 60, "狼牙": 30}, "gp_range": (6, 12)},
+            {"name": "野牛", "lv": 4, "hp": 70, "atk": 12, "def": 5, "chance": 25, "drops": {"生牛肉": 55, "牛皮": 35}, "gp_range": (8, 16)},
+            {"name": "草原巨蜥(BOSS)", "lv": 7, "hp": 150, "atk": 16, "def": 9, "chance": 10, "drops": {"蜥蜴皮": 45, "硬化鱗片": 35, "樹脂": 30}, "gp_range": (18, 30)},
+        ],
+        "items": [("藥草", 20), ("蜂蜜", 20), ("樹脂", 20), ("木材", 20), ("石頭", 20)],
+        "empty_msg": [
+            "你走了好一段路，只有風吹過草浪。",
+            "你蹲下翻找半天，什麼都沒找到。",
+            "遠方傳來獸吼，你決定先撤一步。"
+        ]
+}
+
+}
+
+# ===== 生活職業 / 採集（Phase1 MVP: 只做 herb）=====
+
+HERB_TOOL_NAME = "採集剪"   # 一定要工具
+
+TOOL_CRAFT_COST = {"金屬錠": 1, "木材": 1}
+
+
+# ===== 工具系統（全域）=====
+
+TOOL_DEFS = {
+    # 採集
+    "採集剪": {"life_job": "採集者", "base_dur": 10},
+    # 伐木
+    "斧頭": {"life_job": "伐木工", "base_dur": 10},
+    # 挖礦
+    "十字鎬": {"life_job": "礦工", "base_dur": 10},
+    # 農作
+    "鋤頭": {"life_job": "農夫", "base_dur": 10},
+    # 釣魚
+    "釣竿": {"life_job": "釣客", "base_dur": 10},
+}
+
+def ensure_tools(p: dict) -> dict:
+    """確保 p['tools'] 結構存在；格式：p['tools'][tool_name] = {'dur': int}"""
+    if "tools" not in p or not isinstance(p["tools"], dict):
+        p["tools"] = {}
+    return p["tools"]
+
+def tool_has(p, tool_name):
+    tools = p.get("tools")
+    if not isinstance(tools, dict):
+        return False
+    return tools.get(tool_name, 0) > 0
+
+
+def tool_use_one(p: dict, tool_name: str) -> bool:
+    """
+    消耗 1 點工具耐久；若用完則自動移除工具。
+    回傳 True=有成功消耗；False=沒有工具或耐久不足
+    """
+    tools = ensure_tools(p)
+    if tool_name not in tools:
+        return False
+    dur = int(tools[tool_name].get("dur", 0))
+    if dur <= 0:
+        tools.pop(tool_name, None)
+        return False
+
+    dur -= 1
+    if dur <= 0:
+        tools.pop(tool_name, None)
+    else:
+        tools[tool_name]["dur"] = dur
+    return True
+
+def add_item(inv: dict, item_name: str, qty: int = 1):
+    inv[item_name] = inv.get(item_name, 0) + qty
+    if inv[item_name] <= 0:
+        inv.pop(item_name, None)
+
+# ===== 後端加工配方（全域）=====
+# 格式： { "成品": {"need": {"材料":數量}, "fuel": {"煤炭":數量} 或 None, "effect": {...}, "msg": "..."} }
+
+COOK_RECIPES = {
+    # 不做鮭魚菲力（你說目前釣不到）
+    "黑麵包": {
+        "need": {"小麥": 2},
+        "fuel": {"煤炭": 1},  # 需要燃料
+        "effect": {"ap": 2},
+        "msg": "🍞 香噴噴的黑麵包出爐了！"
+    },
+    "薪火燉肉": {
+        "need": {"生肉": 1},
+        "fuel": {"煤炭": 1},
+        "effect": {"hp_flat": 10, "mp_pct": 0.10, "ap": 1},
+        "msg": "🍲 你煮了一鍋暖呼呼的燉肉。"
+    },
+}
+
+BREW_RECIPES = {
+    "應急藥水": {
+        "need": {"藥草": 2},
+        "fuel": None,
+        "effect": {"hp_flat": 20},
+        "msg": "🧪 你調製出一瓶應急藥水。"
+    },
+    "樹脂醒神露": {
+        "need": {"樹脂": 2},
+        "fuel": None,
+        "effect": {"mp_flat": 30},
+        "msg": "🧪 你萃取出一瓶醒神露。"
+    },
+    # 松針秘釀先留著，等你之後真的能砍到松木/拿到蜂蜜再啟用
+    # "松針秘釀": {...}
+}
+
+CRAFT_RECIPES = {
+    # 先做「金屬治煉」與「工具」就好（裝備系統你說暫時不做）
+    "銅錠": {
+        "need": {"銅礦": 2},
+        "fuel": {"煤炭": 1},
+        "effect": {},
+        "msg": "🔨 你把銅礦冶煉成銅錠。"
+    },
+    "鐵錠": {
+        "need": {"鐵礦": 2},
+        "fuel": {"煤炭": 1},
+        "effect": {},
+        "msg": "🔨 你把鐵礦冶煉成鐵錠。"
+    },
+}
+
+
+# ===== 採集規則（全域）=====
+
+GATHER_RULES = {
+    "herb": {
+        "life_job": "採集者",
+        "maps": ["哨所外圍", "中央平原"],
+        "tool": "採集剪",
+        "msg": {
+            "fail_job": "↳ *你的生活職業不是「採集者」，無法使用 `!herb`*",
+            "fail_tool": "↳ *你沒有工具「採集剪」，無法採集（可用 `!tool` 製作）*",
+        },
+        # 依地圖掉落表：格式 (累積機率上限, 物品名, (最小數量, 最大數量))
+        "rolls_by_map": {
+            "哨所外圍": [
+                (0.70, "藥草", (1, 2)),
+                (0.95, "蜂蜜", (1, 1)),
+                (1.00, None, (0, 0)),
+            ],
+            "中央平原": [
+                (0.55, "藥草", (1, 2)),
+                (0.80, "蜂蜜", (1, 1)),
+                (0.95, "樹脂", (1, 1)),
+                (1.00, None, (0, 0)),
+            ],
+        }
+    },
+}
+
+GATHER_RULES["fell"] = GATHER_RULES["herb"]
+GATHER_RULES["mine"] = GATHER_RULES["herb"]
+GATHER_RULES["farm"] = GATHER_RULES["herb"]
+
+
+SHOP_DATA = {
+    "樹脂之櫃": {
+        "owner": "潔思敏",
+        "greet": "別硬撐。藥在這裡，自己選。",
+        "items": {
+            "藥草": 6,
+            "應急藥水": 15,
+            "治療藥水": 30,
+            "樹脂醒神露": 12,
+            "松針秘釀": 22
+        }
+    },
+    "薪火食堂": {
+        "owner": "米拉",
+        "greet": "先吃點熱的，再談要去哪。",
+        "items": {
+            "黑麵包": 10,
+            "特製肉乾": 25,
+            "補給包": 45,
+            "薪火燉肉": 35
+        }
+    },
+    "巡道補給": {
+        "owner": "諾亞",
+        "greet": "能帶走的，才算補給。",
+        "items": {
+            "乾糧組": 18,
+            "補給包": 45,
+            "簡易帳篷": 28
+        }
+    }
+}
+
+GROWTH_DATA = {
+    "戰士":   {"hp": 0.08, "mp": 0.06, "pri": "STR", "sec": "CON"},
+    "聖騎士": {"hp": 0.09, "mp": 0.07, "pri": "CON", "sec": "INT"},
+    "遊蕩者": {"hp": 0.07, "mp": 0.06, "pri": "DEX", "sec": "LUK"},
+    "法師":   {"hp": 0.06, "mp": 0.09, "pri": "INT", "sec": "DEX"},
+    "遊俠":   {"hp": 0.07, "mp": 0.06, "pri": "DEX", "sec": "STR"},
+}
+
+LEVEL_CAP = 20
+
+AP_RECOVER_MINUTES = 10   # 每幾分鐘回復 1 AP
+AP_MAX_DEFAULT = 10
+
+
+# --- 等級 / 經驗系統（全域）---
+LEVEL_CAP = 20          # 之後要 50 就改這裡
+BASE_EXP = 100
+EXP_GROWTH = 1.18
+
+def exp_to_next(level: int) -> int:
+    """從 level 升到 level+1 需要的 EXP"""
+    return int(round(BASE_EXP * (EXP_GROWTH ** (level - 1))))
+
+def grant_exp(p: dict, gained: int) -> list[str]:
+    """
+    給玩家 EXP，可能連升多級
+    回傳：升級訊息 list（用來丟到戰鬥結束訊息）
+    """
+    msgs = []
+    p.setdefault("level", 1)
+    p.setdefault("exp", 0)
+    p["max_exp"] = exp_to_next(p["level"])
+
+    if p["level"] >= LEVEL_CAP:
+        # 滿等就不再累積（你也可以改成繼續累積但不升級）
+        return msgs
+
+    p["exp"] += max(0, int(gained))
+
+    # 可能一次升好幾級
+    while p["level"] < LEVEL_CAP and p["exp"] >= p["max_exp"]:
+        p["exp"] -= p["max_exp"]
+
+        # ✅ 升級加成（你之前已經放好的比例成長 + 回滿）
+        msg = apply_level_up(p)
+        msgs.append(msg)
+
+        p["max_exp"] = exp_to_next(p["level"])
+
+    return msgs
+
+def calc_mob_exp(mob: dict) -> int:
+    lv = mob.get("lv", 1)
+    hp = mob.get("hp", 10)
+    return int(round(20 + lv * 8 + hp / 10))
+
+def has_materials(inv: dict, need: dict) -> bool:
+    for k, v in need.items():
+        if inv.get(k, 0) < v:
+            return False
+    return True
+
+def consume_materials(inv: dict, need: dict):
+    for k, v in need.items():
+        add_item(inv, k, -v)
+
+# --- 3.5 工具函式（你問的兩段放這）---
+
+def format_item_effect(item_name: str) -> str:
+    eff = ITEMS.get(item_name, {})
+    parts = []
+    if "hp_flat" in eff:
+        parts.append(f"HP +{eff['hp_flat']}")
+    if "hp_pct" in eff:
+        parts.append(f"HP +{int(eff['hp_pct']*100)}%")
+    if "mp_pct" in eff:
+        parts.append(f"MP +{int(eff['mp_pct']*100)}%")
+    if "ap" in eff:
+        parts.append(f"AP +{eff['ap']}")
+    return " / ".join(parts) if parts else "—"
+
+
+import datetime as dt
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+def sync_ap(p: dict) -> int:
+    if not p:
+        return 0
+
+    max_ap = p.get("max_ap", AP_MAX_DEFAULT)
+    cur_ap = p.get("ap", max_ap)
+
+    now = now_utc()
+
+    # 沒時間戳 → 初始化（但不補 AP）
+    if not p.get("last_ap_ts"):
+        p["last_ap_ts"] = now.isoformat()
+        return 0
+
+    last_dt = dt.datetime.fromisoformat(p["last_ap_ts"])
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=dt.timezone.utc)
+
+    elapsed = now - last_dt
+    step = dt.timedelta(minutes=AP_RECOVER_MINUTES)
+
+    gained = int(elapsed.total_seconds() // step.total_seconds())
+
+    if gained <= 0:
+        return 0
+
+    if cur_ap < max_ap:
+        gained = min(gained, max_ap - cur_ap)
+        p["ap"] += gained
+
+    # ✅ 無論 AP 有沒有滿，都推進時間
+    p["last_ap_ts"] = (last_dt + step * gained).isoformat()
+    return gained
+
+import discord
+
+def fmt_lines(d: dict, limit: int = 12) -> str:
+    """把 {name:qty} 變成 '• 名稱 xN'，太多就顯示 +N more"""
+    items = [(k, v) for k, v in d.items() if v and v > 0]
+    items.sort(key=lambda x: (-x[1], x[0]))
+    if not items:
+        return "（空）"
+    shown = items[:limit]
+    more = len(items) - len(shown)
+    lines = [f"• **{k}** ×{v}" for k, v in shown]
+    if more > 0:
+        lines.append(f"…以及其他 {more} 項")
+    return "\n".join(lines)
+
+def build_bag_embed(p: dict) -> discord.Embed:
+    inv = p.get("inventory", {}) or {}
+    tools = p.get("tools", {}) or {}   # Phase2：{"採集剪": {"cur": 12, "max": 18}, ...} 或 "採集剪":12 你也可兼容
+
+    # 分類收集
+    buckets = {"材料": {}, "恢復": {}, "探索道具": {}, "裝備": {}, "其他": {}}
+    for name, qty in inv.items():
+        cat = ITEM_CATEGORY.get(name, "其他")
+        if cat not in buckets:
+            cat = "其他"
+        buckets[cat][name] = qty
+
+    # 工具格式（顯示耐久）
+    tool_lines = []
+    for tname, tval in tools.items():
+        # 兼容兩種存法：int 或 dict
+        if isinstance(tval, dict):
+            cur = tval.get("cur", 0)
+            mx = tval.get("max", cur)
+        else:
+            cur = int(tval)
+            mx = int(tval)
+        tool_lines.append(f"• **{tname}** `{cur}/{mx}`")
+    tool_text = "\n".join(tool_lines) if tool_lines else "（無）"
+
+    embed = discord.Embed(
+        title=f"🎒 {p.get('name','玩家')} 的背包",
+        description=f"💰 **金錢：** `{p.get('gold', 0)}` GP",
+        color=0x3498db
+    )
+
+    # 兩欄排版：材料/恢復 inline=True；工具/其他 inline=True（剛好 2×2）
+    embed.add_field(
+        name=f"{CAT_EMOJI['材料']} 材料",
+        value=fmt_lines(buckets["材料"], limit=10),
+        inline=True
+    )
+    embed.add_field(
+        name=f"{CAT_EMOJI['恢復']} 恢復",
+        value=fmt_lines(buckets["恢復"], limit=10),
+        inline=True
+    )
+
+    embed.add_field(
+        name=f"{CAT_EMOJI['探索道具']} 探索道具",
+        value=fmt_lines(buckets["探索道具"], limit=10),
+        inline=True
+    )
+    embed.add_field(
+        name=f"{CAT_EMOJI['工具']} 工具（耐久）",
+        value=tool_text,
+        inline=True
+    )
+
+    embed.add_field(
+        name=f"{CAT_EMOJI['其他']} 其他",
+        value=fmt_lines(buckets["其他"], limit=10),
+        inline=False
+    )
+
+    embed.set_footer(text="提示：材料=採集/掉落/食材；恢復=會回 HP/MP/AP；工具顯示耐久")
+    return embed
+
+
+INN_COST = 80
+INN_CD_HOURS = 24
+
+def now_utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+def can_inn(p):
+    last = p.get("last_inn")
+    if not last:
+        return True, 0
+
+    last_dt = dt.datetime.fromisoformat(last)
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=dt.timezone.utc)
+
+    elapsed = now_utc() - last_dt
+    cd = dt.timedelta(hours=INN_CD_HOURS)
+
+    if elapsed >= cd:
+        return True, 0
+
+    remain_min = int((cd - elapsed).total_seconds() // 60) + 1
+    return False, remain_min
+
+def apply_item_effect(p: dict, item_name: str):
+    """
+    套用 ITEMS 裡的效果到玩家 p
+    支援：hp_flat / hp_pct / mp_pct / ap
+    回傳 (hp_delta, mp_delta, ap_delta)
+    """
+    eff = ITEMS.get(item_name, {})
+    hp0, mp0, ap0 = p["hp"], p["mp"], p["ap"]
+
+    # HP 固定
+    if "hp_flat" in eff:
+        p["hp"] = min(p["max_hp"], p["hp"] + int(eff["hp_flat"]))
+
+    # HP 百分比（四捨五入）
+    if "hp_pct" in eff:
+        heal = int(round(p["max_hp"] * float(eff["hp_pct"])))
+        p["hp"] = min(p["max_hp"], p["hp"] + heal)
+
+    # MP 百分比（四捨五入）
+    if "mp_pct" in eff:
+        heal = int(round(p["max_mp"] * float(eff["mp_pct"])))
+        p["mp"] = min(p["max_mp"], p["mp"] + heal)
+
+    # AP 固定
+    if "ap" in eff:
+        p["ap"] = min(p.get("max_ap", 10), p["ap"] + int(eff["ap"]))
+
+    return (p["hp"] - hp0, p["mp"] - mp0, p["ap"] - ap0)
+
+def build_post_battle_embed(p, mob_name: str, gold_gain: int, drops: list[str]) -> discord.Embed:
+    embed = discord.Embed(title="⚔️ 戰鬥結束", color=0x2ecc71)
+    embed.add_field(name="對手", value=mob_name, inline=True)
+    embed.add_field(name="獎勵", value=f"🪙 +{gold_gain} GP\n🎁 {', '.join(drops) if drops else '無'}", inline=True)
+    embed.add_field(
+        name="目前狀態",
+        value=(
+            f"❤️ {p['hp']}/{p['max_hp']}  "
+            f"💙 {p['mp']}/{p['max_mp']}  "
+            f"⚡ {p['ap']}/{p.get('max_ap', 10)}\n"
+            f"⭐ Lv.{p.get('level',1)}  EXP {p.get('exp',0)}/{p.get('max_exp',100)}"
+        ),
+        inline=False
+    )
+    return embed
+
+def apply_level_up(p: dict) -> str:
+    job = p["job"]
+    g = GROWTH_DATA[job]
+
+
+    p["level"] += 1
+
+    # 主屬性每級 +1
+    pri = g["pri"]
+    p["stats"][pri] = p["stats"].get(pri, 0) + 1
+
+    # 副屬性每 2 級 +1（例：2,4,6...）
+    if p["level"] % 2 == 0:
+        sec = g["sec"]
+        p["stats"][sec] = p["stats"].get(sec, 0) + 1
+
+    # HP/MP 上限用比例增加（四捨五入）
+    p["max_hp"] = max(1, int(round(p["max_hp"] * (1 + g["hp"]))))
+    p["max_mp"] = max(0, int(round(p["max_mp"] * (1 + g["mp"]))))
+
+    # 你想要：升級直接回滿
+    p["hp"] = p["max_hp"]
+    p["mp"] = p["max_mp"]
+
+    return f"⬆️ 升級！現在 Lv.{p['level']}（{pri}+1" + (f"，{g['sec']}+1" if p["level"] % 2 == 0 else "") + "）"
+
+# --- 4. 戰鬥引擎 ---
+async def auto_battle(ctx, p, mob):
+    logs = [f"⚔️ **戰鬥開始：{p['name']} vs {mob['name']} (Lv.{mob['lv']})**"]
+    p_hp = p["hp"]
+    m_hp = mob["hp"]
+    p_mp = p["mp"]
+    cd = 0
+	# 聖騎士：本場戰鬥用的一次性護盾（減傷%）
+    shield_pct = 0.0
+
+
+    # 簡易基礎攻擊力計算
+    base_atk = p["stats"].get("STR", 5) + p["stats"].get("DEX", 5)
+
+    while p_hp > 0 and m_hp > 0:
+        # --- 同步 p_hp/p_mp 回玩家物件，讓道具套用好做 ---
+        p["hp"] = p_hp
+        p["mp"] = p_mp
+
+        # === 玩家回合：自動補血（吃 ITEMS 的 %/flat）===
+        if p_hp < p["max_hp"] * 0.3:
+            for medicine in ["治療藥水", "應急藥水", "藥草"]:
+                if p["inventory"].get(medicine, 0) > 0:
+                    hp_d, mp_d, ap_d = apply_item_effect(p, medicine)
+
+                    p["inventory"][medicine] -= 1
+                    if p["inventory"][medicine] <= 0:
+                        p["inventory"].pop(medicine, None)
+
+                    # 更新本地變數
+                    p_hp, p_mp = p["hp"], p["mp"]
+                    logs.append(
+                        f"🧪 自動使用 **{medicine}**，恢復 HP {hp_d}"
+                        + (f"，MP {mp_d}" if mp_d else "")
+                        + "！"
+                    )
+                    break
+
+        # === 玩家回合：決定技能 or 普攻 ===
+        used_skill = False
+        dmg = 0
+        ignore_def_pct = 0.0  # 遊俠用：部分無視防禦
+
+        # 這裡保留你原本的 base_atk
+        dmg = base_atk
+
+        if cd == 0:
+            # 戰士：重擊（高倍率）
+            if p["job"] == "戰士" and p_mp >= 5:
+                dmg = int(base_atk * 1.5)
+                p_mp -= 5
+                cd = 3
+                used_skill = True
+                logs.append(f"💥 施放 [重擊] 造成 {dmg} 傷害！")
+
+            # 聖騎士：神聖打擊（傷害略低 + 下一次被打減傷）
+            elif p["job"] == "聖騎士" and p_mp >= 8:
+                dmg = int(base_atk * 1.2)
+                p_mp -= 8
+                cd = 3
+                used_skill = True
+
+                shield_pct = 0.25  # ✅ 下一次怪物打你時，減傷 25%
+                logs.append(f"🛡️ 施放 [神聖打擊] 造成 {dmg} 傷害，並獲得護盾（下次受傷 -25%）！")
+
+            # 遊蕩者：致命一擊（高倍率 + 20% 翻倍）
+            elif p["job"] == "遊蕩者" and p_mp >= 6:
+                dmg = int(base_atk * 1.7)
+                if random.random() < 0.2:
+                    dmg *= 2
+                    logs.append("⚡ 觸發致命一擊！")
+                p_mp -= 6
+                cd = 4
+                used_skill = True
+                logs.append(f"🗡️ 施放 [致命一擊] 造成 {dmg} 傷害！")
+
+            # 法師：法術（吃 INT，讓法師真的像法師）
+            elif p["job"] == "法師" and p_mp >= 6:
+                int_stat = p["stats"].get("INT", 5)
+                dmg = int(base_atk * 1.2 + int_stat * 1.5)
+                p_mp -= 6
+                cd = 3
+                used_skill = True
+                logs.append(f"✨ 施放 [火球術] 造成 {dmg} 傷害！")
+
+            # 遊俠：精準射擊（中倍率 + 部分無視防禦）
+            elif p["job"] == "遊俠" and p_mp >= 6:
+                dmg = int(base_atk * 1.35)
+                ignore_def_pct = 0.5  # ✅ 無視對方 50% 防禦
+                p_mp -= 6
+                cd = 3
+                used_skill = True
+                logs.append(f"🏹 施放 [精準射擊] 造成 {dmg} 傷害（無視 50% 防禦）！")
+
+
+        # === 結算傷害（技能與普攻共用）===
+        eff_def = mob["def"]
+        if ignore_def_pct > 0:
+            eff_def = int(mob["def"] * (1 - ignore_def_pct))
+
+        real_dmg = max(1, dmg - eff_def)
+        m_hp -= real_dmg
+
+        if not used_skill:
+            logs.append(f"🗡️ 普通攻擊造成 {real_dmg} 傷害！")
+
+        if m_hp <= 0:
+            break
+
+        # === 怪物回合 ===
+        p_dmg = max(1, mob["atk"] - (p["stats"].get("CON", 5) // 2))
+
+        # ✅ 聖騎士護盾：只吃一次，吃完歸零
+        if shield_pct > 0:
+            reduced = max(1, int(p_dmg * (1 - shield_pct)))
+            logs.append(f"🛡️ 護盾吸收傷害！你受到 {reduced} 傷害（原本 {p_dmg}）")
+            p_dmg = reduced
+            shield_pct = 0.0
+
+        p_hp -= p_dmg
+
+
+        # === 每回合結束 CD 遞減 ===
+        if cd > 0:
+            cd -= 1
+
+    # === while 結束後：把結果寫回玩家 ===
+    p["hp"] = p_hp
+    p["mp"] = p_mp
+
+    if p_hp <= 0:
+        p["hp"] = 1  # 保留一命
+        return False, logs + ["💀 你被打倒了... 逃回了哨所。"], None
+
+    # === 掉落判定（戰鬥結束才做）===
+    received = []
+    for item, chance in mob["drops"].items():
+        if random.randint(1, 100) <= chance:
+            p["inventory"][item] = p["inventory"].get(item, 0) + 1
+            received.append(item)
+
+    gold_drop = random.randint(*mob["gp_range"])
+    p["gold"] += gold_drop
+    logs.append(
+        f"🏆 勝利！"
+    )
+
+    exp_gain = calc_mob_exp(mob)
+    level_msgs = grant_exp(p, exp_gain)
+    logs.append(f"✨ 獲得 EXP：{exp_gain}（{p.get('exp',0)}/{p.get('max_exp',100)}）")
+    logs.extend(level_msgs)
+
+
+    post_embed = discord.Embed(title="⚔️ 戰鬥結束", color=0x2ecc71)
+
+    post_embed.add_field(name="對手", value=f"{mob['name']} (Lv.{mob['lv']})", inline=True)
+
+    drop_text = "、".join(received) if received else "無"
+    post_embed.add_field(
+        name="獎勵",
+        value=f"🪙 +{gold_drop} GP\n🎁 {drop_text}",
+        inline=True
+    )
+
+    post_embed.add_field(
+        name="目前狀態",
+        value=(
+            f"❤️ HP: {p['hp']}/{p['max_hp']}\n"
+            f"💙 MP: {p['mp']}/{p['max_mp']}\n"
+            f"⚡ AP: {p['ap']}/10\n"
+            f"⭐ 等級: Lv.{p.get('level', 1)}\n"
+            f"📈 EXP: {p.get('exp', 0)}/{p.get('max_exp', 100)}"
+        ),
+        inline=False
+    )
+
+    return True, logs, post_embed
+
+
+
+# --- 5. UI 元件 ---
+class DeleteConfirmView(discord.ui.View):
+    def __init__(self, user_id):
+        super().__init__(timeout=30)
+        self.user_id = str(user_id)
+    @discord.ui.button(label="確認刪除", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if str(interaction.user.id) != self.user_id: return
+        data = load_data()
+        if self.user_id in data:
+            del data[self.user_id]
+            save_data(data)
+            await interaction.response.edit_message(content="💥 角色已從史冊中抹除。", view=None)
+
+class RollProcessView(discord.ui.View):
+    def __init__(self, job_name):
+        super().__init__()
+        self.job_name = job_name
+
+    @discord.ui.button(label="🎲 擲下命運之骰", style=discord.ButtonStyle.primary)
+    async def roll(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # 1. 初始化顯示
+        await interaction.response.edit_message(content="✨ 女神正在為你擲骰 (6取5)...", view=None)
+        msg = await interaction.followup.send("🎲 [ - , - , - , - , - , - ]")
+
+        # 2. 擲骰動畫 (一個一個顯示數字)
+        raw_rolls = []
+        for i in range(6):
+            await asyncio.sleep(0.4)  # 營造氣氛的停頓
+            num = random.randint(1, 10)
+            raw_rolls.append(num)
+            # 動態更新畫面上的數字列表
+            display = " , ".join(map(str, raw_rolls)) + " , - " * (5 - i)
+            await msg.edit(content=f"🎲 [ {display} ]")
+
+        # 3. 數值邏輯計算
+        sorted_rolls = sorted(raw_rolls, reverse=True)
+        dropped = sorted_rolls.pop()  # 丟棄最小值
+        rolls = sorted_rolls  # 留下的 5 個數字
+
+        job_data = JOBS[self.job_name]
+        # 分配主、副屬性
+        final_stats = {
+            job_data["pri"]: rolls.pop(0) + job_data["bonus"], 
+            job_data["sec"]: rolls.pop(0)
+        }
+        # 剩下的隨機分配給其餘屬性
+        rem_attrs = [a for a in ["STR", "CON", "INT", "DEX", "LUK"] if a not in final_stats]
+        random.shuffle(rem_attrs)
+        for i, attr in enumerate(rem_attrs):
+            final_stats[attr] = rolls[i]
+
+        # 4. 血量與魔力公式
+        hp = 90 + (final_stats["CON"] * job_data["hp_m"])
+        mp = 20 + (final_stats["INT"] * job_data["mp_m"])
+
+        # 5. 存檔到 JSON
+        p_data = {
+            "name": interaction.user.name, "job": self.job_name, "stats": final_stats,
+            "hp": hp, "max_hp": hp, "mp": mp, "max_mp": mp,
+            "ap": 10, "max_ap": 10, "level": 1, "exp": 0, "max_exp": exp_to_next(1),
+			"last_ap_ts": now_utc().isoformat(),
+            "gold": 100, "inventory": {"黑麵包": 3, "補給包": 1, "應急藥水": 3, "採集剪": 1},
+			"life_job": None,
+			"tools": {},
+            "location": "斷木哨所", "explore_count": 0
+        }
+        data = load_data()
+        data[str(interaction.user.id)] = p_data
+        save_data(data)
+		# === 創角後：要求選生活志向（一定要選）===
+        embed2 = discord.Embed(
+            title="🧭 請選擇你的生活志向",
+            description=(
+                "你只能選 1 種生活職業。\n"
+                f"更改志向有 **{LIFE_JOB_CD_DAYS} 天冷卻**。\n\n"
+                "🌿 採集者 / 🪓 伐木工 / ⛏️ 礦工 / 🌾 農夫 / 🎣 釣客\n"
+                "🍳 廚師 / 🧪 藥師 / 🛠️ 工匠"
+            ),
+            color=0x3498db
+        )
+        await interaction.followup.send(embed=embed2, view=LifeJobView(interaction.user.id))
+
+
+
+        # 6. 自動展示角色狀態卡 (Status)
+        embed = discord.Embed(title=f"⚔️ 冒險者 {interaction.user.name} (創角完成)", color=0x2ecc71)
+        embed.add_field(name="職業", value=self.job_name, inline=True)
+        embed.add_field(name="❤️ HP", value=f"{hp}/{hp}", inline=True)
+        embed.add_field(name="💙 MP", value=f"{mp}/{mp}", inline=True)
+
+        s = final_stats
+        stats_str = f"STR: `{s['STR']}` | CON: `{s['CON']}` | INT: `{s['INT']}` | DEX: `{s['DEX']}` | LUK: `{s['LUK']}`"
+        embed.add_field(name=f"📊 屬性分配 (已捨棄最低分: {dropped})", value=stats_str, inline=False)
+        embed.set_footer(text="歡迎來到斯卡雷諾頓！輸入 !explore 開始你的第一次探索。")
+
+        await msg.edit(content="✅ **命運已定！你的冒險者數據如下：**", embed=embed)
+        await interaction.followup.send("歡迎加入冒險者公會！請到地圖頻道開始你的旅程。")
+        await interaction.followup.send("請選擇你的生活職業（之後採集/製作會用到）：", view=LifeJobView(interaction.user.id))
+
+
+class JobSelect(discord.ui.Select):
+    def __init__(self):
+        options = [discord.SelectOption(label=n) for n in JOBS.keys()]
+        super().__init__(placeholder="選擇你的職業...", options=options)
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content=f"選擇職業：**{self.values[0]}**", view=RollProcessView(self.values[0]))
+
+def build_shop_embed(shop_name: str) -> discord.Embed:
+    s = SHOP_DATA[shop_name]
+    embed = discord.Embed(
+        title=f"🏪 {shop_name}",
+        description=f"**老闆：{s['owner']}**\n「{s['greet']}」",
+        color=0x2ecc71
+    )
+
+    lines = []
+    for item, price in s["items"].items():
+        effect = format_item_effect(item)
+        lines.append(f"• **{item}**｜{effect}｜`{price} GP`")
+
+    embed.add_field(name="商品", value="\n".join(lines) if lines else "（目前沒有商品）", inline=False)
+    embed.set_footer(text="購買：!buy 店名 物品 數量　例：!buy 樹脂之櫃 應急藥水 2")
+    return embed
+
+class LifeJobSelect(discord.ui.Select):
+    def __init__(self, owner_id: int):
+        self.owner_id = str(owner_id)
+        options = [discord.SelectOption(label=k, description=f"起始工具：{v['tool']}") for k, v in LIFE_JOBS.items()]
+        super().__init__(placeholder="選擇你的生活志向（生活職業）", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if str(interaction.user.id) != self.owner_id:
+            return await interaction.response.send_message("這不是你的選單。", ephemeral=True)
+
+        choice = self.values[0]
+        data = load_data()
+        p = data.get(str(interaction.user.id))
+        if not p:
+            return await interaction.response.send_message("找不到角色資料，請先 !create。", ephemeral=True)
+
+        p["life_job"] = choice
+
+        # 先送你一把起始工具（Phase1.5 只做「擁有」，耐久/消耗 Phase2 再做）
+        tool = LIFE_JOBS[choice]["tool"]
+        p["inventory"][tool] = p["inventory"].get(tool, 0) + 1
+
+        save_data(data)
+
+        await interaction.response.edit_message(
+            content=f"✅ 生活職業已設定為 **{choice}**，你獲得工具：**{tool}**（已放入背包）",
+            view=None
+        )
+
+class LifeJobView(discord.ui.View):
+    def __init__(self, user_id: int, *, allow_cd_check: bool = True):
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        self.allow_cd_check = allow_cd_check  # 創角時可視需求開/關（這裡預設開）
+
+    async def _set_life_job(self, interaction: discord.Interaction, job_name: str):
+        if interaction.user.id != self.user_id:
+            return await interaction.response.send_message("❌ 這不是你的選單喔。", ephemeral=True)
+
+        data = load_data()
+        p = data.get(str(interaction.user.id))
+        if not p:
+            return await interaction.response.send_message("❌ 找不到角色資料，請先 `!create`。", ephemeral=True)
+
+        # 冷卻檢查（創角後第一次選也會寫入 cd_until；但若你希望第一次不檢查可把 allow_cd_check=False）
+        if self.allow_cd_check:
+            ok, remain_min = can_change_life_job(p)
+            if not ok and p.get("life_job"):  # 已有志向才限制；沒志向就讓他選
+                return await interaction.response.send_message(
+                    f"⏳ 生活職業剛更改過，距離下次可更改還需 **{remain_min} 分鐘**。",
+                    ephemeral=True
+                )
+
+        # 寫入
+        p["life_job"] = job_name
+        p["life_job_cd_until"] = (now_utc() + dt.timedelta(days=LIFE_JOB_CD_DAYS)).isoformat()
+        save_data(data)
+
+        emoji = LIFE_JOBS[job_name]["emoji"]
+        tool = LIFE_JOBS[job_name]["tool"]
+        tool_text = f"📌 對應工具：**{tool}**" if tool else "📌 此職業不需要採集工具"
+
+        await interaction.response.edit_message(
+            content=f"✅ 生活志向已選擇：{emoji} **{job_name}**\n{tool_text}\n"
+                    f"若要更改，請使用 `!改志向`（{LIFE_JOB_CD_DAYS} 天冷卻）。",
+            view=None
+        )
+
+class ShopMenuView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=60)
+        self.owner_id = str(owner_id)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.owner_id:
+            await interaction.response.send_message("這不是你的商店選單。", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="🧪 樹脂之櫃", style=discord.ButtonStyle.primary)
+    async def shop_herb(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=build_shop_embed("樹脂之櫃"), view=ShopDetailView(self.owner_id))
+
+    @discord.ui.button(label="🍲 薪火食堂", style=discord.ButtonStyle.primary)
+    async def shop_food(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=build_shop_embed("薪火食堂"), view=ShopDetailView(self.owner_id))
+
+    @discord.ui.button(label="🧺 巡道補給", style=discord.ButtonStyle.primary)
+    async def shop_supply(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=build_shop_embed("巡道補給"), view=ShopDetailView(self.owner_id))
+
+
+class ShopDetailView(discord.ui.View):
+    def __init__(self, owner_id: str):
+        super().__init__(timeout=60)
+        self.owner_id = str(owner_id)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if str(interaction.user.id) != self.owner_id:
+            await interaction.response.send_message("這不是你的商店介面。", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="⬅️ 返回店鋪清單", style=discord.ButtonStyle.secondary)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = discord.Embed(
+            title="🏘️ 斷木哨所｜店鋪清單",
+            description="點選按鈕查看商品（酒館請用 `!tavern`）。",
+            color=0x3498db
+        )
+        embed.add_field(
+            name="店鋪",
+            value="\n".join([f"• **{name}**（{s['owner']}）" for name, s in SHOP_DATA.items()]),
+            inline=False
+        )
+        await interaction.response.edit_message(embed=embed, view=ShopMenuView(int(self.owner_id)))
+
+
+class TavernView(discord.ui.View):
+    def __init__(self, user_id):
+        super().__init__(timeout=60)
+        self.user_id = str(user_id)
+
+    @discord.ui.button(label="🛌 投宿（80 GP）", style=discord.ButtonStyle.green)
+    async def inn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if str(interaction.user.id) != self.user_id:
+            return
+
+        data = load_data()
+        p = data.get(self.user_id)
+
+        if p["gold"] < INN_COST:
+            return await interaction.response.send_message("💰 金幣不足。", ephemeral=True)
+
+        ok, remain = can_inn(p)
+        if not ok:
+            return await interaction.response.send_message(
+                f"⏳ 今天已投宿過，還需等待 **{remain} 分鐘**。",
+                ephemeral=True
+            )
+
+        p["gold"] -= INN_COST
+        p["hp"] = p["max_hp"]
+        p["mp"] = p["max_mp"]
+        p["ap"] = p.get("max_ap", 10)
+		p["last_ap_ts"] = now_utc().isoformat()
+        p["last_inn"] = now_utc().isoformat()
+
+        save_data(data)
+        await interaction.response.edit_message(
+            content="🌙 你在巨木之心休息了一晚，狀態全滿。",
+            view=None
+        )
+
+
+# --- 6. 指令區 ---
+@bot.event
+async def on_ready():
+    if not ap_recovery.is_running():
+        ap_recovery.start()
+    print(f"✅ {bot.user} 已上線")
+
+# ✅ 改成：每 1 分鐘跑一次，但用 sync_ap(p) 計算「離線期間應補多少」
+@tasks.loop(minutes=1)
+async def ap_recovery():
+    data = load_data()
+    dirty = False
+
+    for p in data.values():
+        gained = sync_ap(p)
+        if gained >= 0:
+            dirty = True
+
+    if dirty:
+        save_data(data)
+
+@bot.command(name="create", aliases=["創造角色"])
+async def create(ctx):
+    if str(ctx.author.id) in load_data(): return await ctx.send("❌ 已有角色。")
+    view = discord.ui.View(); view.add_item(JobSelect())
+    await ctx.send("🔮 選擇職業：", view=view)
+
+@bot.command(name="status", aliases=["狀態"])
+async def status(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    embed = discord.Embed(
+        title=f"📜 {p['name']}（{p['job']} Lv.{p.get('level', 1)}）",
+        color=0x3498db
+    )
+
+    embed.add_field(
+        name="生存狀態",
+        value=(
+            f"❤️ HP: {p['hp']}/{p['max_hp']}\n"
+            f"💙 MP: {p['mp']}/{p['max_mp']}\n"
+            f"⚡ AP: {p['ap']}/{p.get('max_ap', 10)}"
+        ),
+        inline=True
+    )
+
+    embed.add_field(
+        name="成長",
+        value=f"📈 EXP: {p.get('exp', 0)}/{p.get('max_exp', 100)}",
+        inline=True
+    )
+
+    embed.add_field(
+        name="財富",
+        value=f"🪙 {p.get('gold', 0)} GP",
+        inline=False
+    )
+
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="bag", aliases=["inv", "背包"])
+async def bag(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+    await ctx.send(embed=build_bag_embed(p))
+
+
+    gold, mats, consumes, equips, tool_lines, others = classify_inventory(p)
+
+    embed = discord.Embed(
+        title=f"🎒 {p['name']} 的背包",
+        description=f"💰 **金錢：{gold} GP**",
+        color=0x3498db
+    )
+
+    embed.add_field(
+        name="🧱 材料",
+        value=fmt_lines(mats),
+        inline=True
+    )
+
+    embed.add_field(
+        name="🧪 恢復道具",
+        value=fmt_lines(consumes),
+        inline=True
+    )
+
+    embed.add_field(
+        name="🧰 生活工具（耐久）",
+        value=fmt_lines(tool_lines),
+        inline=False
+    )
+
+    embed.add_field(
+        name="🛡️ 裝備",
+        value=fmt_lines(equips),
+        inline=True
+    )
+
+    embed.add_field(
+        name="📦 其他",
+        value=fmt_lines(others),
+        inline=True
+    )
+
+    await ctx.send(embed=embed)
+
+
+
+@bot.command(name="explore", aliases=["探索"])
+async def explore(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    # ✅ 只允許探索地圖（外圍 / 中央平原）
+    loc_name = await require_in_maps(ctx, ["哨所外圍", "中央平原"])
+    if not loc_name:
+        return
+
+    loc = LOCATION_DATA[loc_name]
+
+    if p["ap"] < 1:
+        return await ctx.send("⚡ 體力不足！")
+
+    p["ap"] -= 1
+    ap_info = f"（⚡ AP -1，剩餘：{p['ap']}/10）"
+
+    # ✅ 一定要在這裡定義
+    rand = random.random()
+
+    # 1. BOSS
+    if loc_name == "哨所外圍" and p.get("explore_count", 0) >= 4 and rand < 0.2:
+        mob = next(m for m in loc['mobs'] if "BOSS" in m['name'])
+        win, logs, s_embed = await auto_battle(ctx, p, mob)
+        p['explore_count'] = 0
+        await ctx.send(f"⚠️ **遭遇到強大的 {mob['name']}！**{ap_info}")
+        await ctx.send("\n".join(logs[-3:]))
+        if s_embed: await ctx.send(embed=s_embed)
+
+    # 2. 一般戰鬥
+    elif rand < 0.4: 
+        mob = random.choice([m for m in loc['mobs'] if "BOSS" not in m['name']])
+        win, logs, s_embed = await auto_battle(ctx, p, mob)
+        await ctx.send(f"⚔️ **遭遇魔物：{mob['name']}**{ap_info}")
+        await ctx.send("\n".join(logs[-3:]))
+        if s_embed: await ctx.send(embed=s_embed)
+
+    # 3. 獲得道具
+    elif rand < 0.7:
+        it, _ = random.choice(loc["items"])
+        qty = 1 # 目前固定撿到 1 個
+        p["inventory"][it] = p["inventory"].get(it, 0) + qty
+        await ctx.send(f"🌿 你在草叢裡搜查，找到了 **{it} x{qty}**！{ap_info}")
+
+    # 4. 沒找到東西
+    else:
+        msg = random.choice(loc["empty_msg"])
+        await ctx.send(f"🍃 {msg}{ap_info}")
+
+    # --- 5. 通用解鎖判定（以「目前頻道地圖」loc_name 為準） ---
+    if loc_name in UNLOCK_RULES:
+        p.setdefault("explore_counts", {})
+        p.setdefault("unlocks", {})
+
+        # 累積探索次數（每張地圖各自累積）
+        p["explore_counts"][loc_name] = p["explore_counts"].get(loc_name, 0) + 1
+        cur = p["explore_counts"][loc_name]
+
+        rule = UNLOCK_RULES[loc_name]
+        target = rule["unlock"]
+        need = rule["need"]
+
+        # 達標 → 解鎖 + 發通行證 role + 系統提示（只發一次）
+        if (not p["unlocks"].get(target, False)) and cur >= need:
+            p["unlocks"][target] = True
+
+            # 發通行證身分組（讓頻道可見）
+            if ctx.guild and target in UNLOCK_ROLES:
+                role = ctx.guild.get_role(UNLOCK_ROLES[target])
+                if role:
+                    try:
+                        await ctx.author.add_roles(role, reason=f"解鎖地圖：{target}")
+                    except discord.Forbidden:
+                        await ctx.send("⚠️ 我沒有權限發通行證身分組（請確認 Bot 有 Manage Roles，且 Bot 角色在通行證 role 之上）。")
+
+            # 系統提示 + 頻道連結
+            if target in DEST_CHANNELS:
+                await ctx.send(
+                    f"🎉 **新地圖已解鎖：{target}！**\n"
+                    f"你在 **{loc_name}** 的探索累積已達 `{need}` 次。\n"
+                    f"➡️ 歡迎前往新地圖探險：{ch_link(DEST_CHANNELS[target])}"
+                )
+
+    # ✅ 最後統一存檔（只存一次就好）
+    save_data(data)
+
+
+
+@bot.command(name="delete", aliases=["刪除角色"])
+async def delete(ctx):
+    await ctx.send("⚠️ 確定刪除角色？", view=DeleteConfirmView(ctx.author.id))
+
+@bot.command(name="buy", aliases=["購買"])
+async def buy(ctx, shop_name: str, item: str, amount: int = 1):
+    if amount <= 0:
+        return await ctx.send("❌ 數量要大於 0。")
+
+    # 店名容錯（允許部分輸入）
+    matched = None
+    for name in SHOP_DATA.keys():
+        if shop_name == name or shop_name in name:
+            matched = name
+            break
+    if not matched:
+        return await ctx.send("❌ 找不到這間店。先 `!shop` 看店鋪清單。")
+
+    s = SHOP_DATA[matched]
+    if item not in s["items"]:
+        return await ctx.send("❌ 這間店沒賣這個。")
+
+    data = load_data()
+    p = data.get(str(ctx.author.id))
+    if not p:
+        return await ctx.send("❌ 請先 `!create`。")
+
+    price = s["items"][item]
+    cost = price * amount
+    if p["gold"] < cost:
+        return await ctx.send(f"💰 金幣不足，需要 {cost} GP。")
+
+    p["gold"] -= cost
+    p["inventory"][item] = p["inventory"].get(item, 0) + amount
+    save_data(data)
+    await ctx.send(f"🛒 你在 **{matched}** 購買了 **{item} x{amount}**（-{cost} GP）。")
+
+
+@bot.command(name="use", aliases=["使用"])
+async def use(ctx, item: str):
+    data = load_data()
+    p = data.get(str(ctx.author.id))
+    if not p:
+        return await ctx.send("❌ 請先創建角色。")
+
+    if item not in p["inventory"] or p["inventory"][item] <= 0:
+        return await ctx.send("❌ 你沒有這個道具。")
+
+    if item not in ITEMS:
+        return await ctx.send("❌ 這個道具無法使用。")
+
+    eff = ITEMS[item]
+    msg = []
+
+    # HP 固定
+    if "hp_flat" in eff:
+        heal = eff["hp_flat"]
+        p["hp"] = min(p["max_hp"], p["hp"] + heal)
+        msg.append(f"❤️ HP +{heal}")
+
+    # HP 百分比
+    if "hp_pct" in eff:
+        heal = round(p["max_hp"] * eff["hp_pct"])
+        p["hp"] = min(p["max_hp"], p["hp"] + heal)
+        msg.append(f"❤️ HP +{heal}")
+
+    # MP 百分比
+    if "mp_pct" in eff:
+        heal = round(p["max_mp"] * eff["mp_pct"])
+        p["mp"] = min(p["max_mp"], p["mp"] + heal)
+        msg.append(f"💙 MP +{heal}")
+
+    # AP
+    if "ap" in eff:
+        p["ap"] = min(p.get("max_ap", 10), p["ap"] + eff["ap"])
+        msg.append(f"⚡ AP +{eff['ap']}")
+
+    p["inventory"][item] -= 1
+    if p["inventory"][item] <= 0:
+        del p["inventory"][item]
+
+    save_data(data)
+    await ctx.send(f"✅ 使用 **{item}**：{' / '.join(msg)}")
+
+@bot.command(name="shop", aliases=["商店"])
+async def shop(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    loc_name = await require_in_maps(ctx, ["斷木哨所"])
+    if not loc_name:
+        return    
+
+    embed = discord.Embed(
+        title="🏘️ 斷木哨所｜店鋪清單",
+        description="點選按鈕查看商品（酒館請用 `!tavern`）。",
+        color=0x3498db
+    )
+    embed.add_field(
+        name="店鋪",
+        value="\n".join([f"• **{name}**（{s['owner']}）" for name, s in SHOP_DATA.items()]),
+        inline=False
+    )
+
+    await ctx.send(embed=embed, view=ShopMenuView(ctx.author.id))
+
+
+@bot.command(name="tavern", aliases=["酒館"])
+async def tavern(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    loc_name = await require_in_maps(ctx, ["斷木哨所"])
+    if not loc_name:
+        return
+
+    # 你原本的習慣：限制要在斷木哨所頻道
+    if "斷木哨所" not in ctx.channel.name:
+        return await ctx.send("🏚️ 這裡沒有酒館，請前往附近的城市或村落。")
+
+    embed = discord.Embed(
+        title="🏠 巨木之心酒館",
+        description="**歐森**：嘿！進來坐坐喝一杯啊！投宿一晚 **80 GP**（24 小時 1 次）。",
+        color=0xe67e22
+    )
+    await ctx.send(embed=embed, view=TavernView(ctx.author.id))
+
+@bot.command(name="herb", aliases=["採集", "採藥"])
+async def herb(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    rule = GATHER_RULES["herb"]
+
+    # 0) 生活職業限制（暫時只檢查是否為採集者）
+    if p.get("life_job") != "採集者":
+        return await ctx.send(rule["msg"]["fail_job"])
+
+
+    # 1) 地圖限制：只能在外圍/平原
+    loc_name = await require_in_maps(ctx, rule["maps"])
+    if not loc_name:
+        return
+
+    # 2) 工具檢查
+    if not tool_has(p, rule["tool"]):
+        return await ctx.send(rule["msg"]["fail_tool"])
+
+    # 3) AP 檢查與扣除
+    if p.get("ap", 0) < 1:
+        return await ctx.send("⚡ 體力不足！")
+
+    p["ap"] -= 1
+    ap_text = f"(⚡ AP -1，剩餘：{p['ap']}/{p.get('max_ap', 10)})"
+
+    # 4) 扣工具耐久
+    tool_use_one(p, rule["tool"])
+
+    # 5) 依地圖掉落
+    rolls = rule["rolls_by_map"].get(loc_name, [])
+    r = random.random()
+    got = None
+    qty = 1
+    for upper, item_name, qty_range in rolls:
+        if r <= upper:
+            got = item_name
+            if got:
+                qty = random.randint(qty_range[0], qty_range[1])
+            break
+
+    if not got:
+        save_data(data)
+        return await ctx.send(f"🌿 你翻找了一下，但什麼都沒找到。{ap_text}")
+
+    inv = p.setdefault("inventory", {})
+    add_item(inv, got, qty)
+
+    save_data(data)
+    return await ctx.send(f"🌿 你採集到了 **{got}** x{qty}！{ap_text}")
+
+	
+@bot.command(name="life", aliases=["改志向", "志向"])
+async def life(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    # 冷卻提示（如果已經選過才限制）
+    if p.get("life_job"):
+        ok, remain_min = can_change_life_job(p)
+        if not ok:
+            return await ctx.send(f"⏳ 生活職業冷卻中，距離下次可更改還需 **{remain_min} 分鐘**。")
+
+    cur = p.get("life_job")
+    cur_text = f"目前志向：**{LIFE_JOBS[cur]['emoji']} {cur}**" if cur else "目前尚未選擇志向。"
+
+    embed = discord.Embed(
+        title="🧭 生活職業選擇",
+        description=f"{cur_text}\n\n請點選下方按鈕選擇（更改後 {LIFE_JOB_CD_DAYS} 天內不能再改）。",
+        color=0x3498db
+    )
+    await ctx.send(embed=embed, view=LifeJobView(ctx.author.id))
+
+@bot.command(name="tool", aliases=["工具", "做工具"])
+async def tool_cmd(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    life = p.get("life_job")
+    if not life:
+        return await ctx.send("↳ 你還沒有生活職業。請先在創角時選擇，或用 `!life` 重新選擇。")
+
+    # 找出這個 life_job 對應的工具
+    tool_name = None
+    for t, info in TOOL_DEFS.items():
+        if info["life_job"] == life:
+            tool_name = t
+            break
+
+    if not tool_name:
+        return await ctx.send("↳ 你的生活職業目前不需要工具。")
+
+    inv = p.setdefault("inventory", {})
+    # 材料檢查
+    for mat, need in TOOL_CRAFT_COST.items():
+        if inv.get(mat, 0) < need:
+            return await ctx.send(f"↳ 缺少材料：{mat} x{need}（目前：{inv.get(mat, 0)}）")
+
+    # 扣材料
+    for mat, need in TOOL_CRAFT_COST.items():
+        add_item(inv, mat, -need)
+
+    # 給工具（耐久）
+    tools = ensure_tools(p)
+    base_dur = TOOL_DEFS[tool_name]["base_dur"]
+
+    # 如果已經有同名工具，直接補回耐久到 base_dur（避免堆一堆同名工具）
+    tools[tool_name] = {"dur": base_dur}
+
+    save_data(data)
+    return await ctx.send(f"🧰 你製作了工具 **{tool_name}**（耐久 {base_dur}）。")
+
+@bot.command(name="cook", aliases=["廚師", "烹飪", "料理"])
+async def cook(ctx, item_name: str = None, qty: int = 1):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    if p.get("life_job") != "廚師":
+        return await ctx.send("↳ 你的生活職業不是「廚師」，無法使用 `!cook`。")
+
+    if not item_name:
+        lines = ["🍳 可烹飪："]
+        for k in COOK_RECIPES.keys():
+            lines.append(f"- {k}")
+        lines.append("用法：`!cook 物品名 數量`（例如：`!cook 黑麵包 2`）")
+        return await ctx.send("\n".join(lines))
+
+    if qty < 1:
+        return await ctx.send("↳ 數量要 >= 1")
+
+    if item_name not in COOK_RECIPES:
+        return await ctx.send("↳ 沒有這個食譜。可以先用 `!cook` 查看清單。")
+
+    recipe = COOK_RECIPES[item_name]
+    inv = p.setdefault("inventory", {})
+
+    # 檢查材料（含燃料）
+    need = dict(recipe["need"])
+    fuel = recipe.get("fuel") or {}
+    # 做 qty 份：材料倍數
+    need_qty = {k: v * qty for k, v in need.items()}
+    fuel_qty = {k: v * qty for k, v in fuel.items()}
+
+    if not has_materials(inv, need_qty):
+        return await ctx.send("↳ 材料不足。")
+    if fuel_qty and not has_materials(inv, fuel_qty):
+        return await ctx.send("↳ 燃料不足（煤炭不夠）。")
+
+    # 扣材料
+    consume_materials(inv, need_qty)
+    if fuel_qty:
+        consume_materials(inv, fuel_qty)
+
+    # 成品進背包
+    add_item(inv, item_name, qty)
+
+    save_data(data)
+    return await ctx.send(f"{recipe['msg']}（{item_name} x{qty}）")
+
+@bot.command(name="brew", aliases=["藥師", "製藥", "調藥"])
+async def brew(ctx, item_name: str = None, qty: int = 1):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    if p.get("life_job") != "藥師":
+        return await ctx.send("↳ 你的生活職業不是「藥師」，無法使用 `!brew`。")
+
+    if not item_name:
+        lines = ["🧪 可製藥："]
+        for k in BREW_RECIPES.keys():
+            lines.append(f"- {k}")
+        lines.append("用法：`!brew 物品名 數量`（例如：`!brew 應急藥水 2`）")
+        return await ctx.send("\n".join(lines))
+
+    if qty < 1:
+        return await ctx.send("↳ 數量要 >= 1")
+
+    if item_name not in BREW_RECIPES:
+        return await ctx.send("↳ 沒有這個配方。可以先用 `!brew` 查看清單。")
+
+    recipe = BREW_RECIPES[item_name]
+    inv = p.setdefault("inventory", {})
+
+    need_qty = {k: v * qty for k, v in recipe["need"].items()}
+    if not has_materials(inv, need_qty):
+        return await ctx.send("↳ 材料不足。")
+
+    consume_materials(inv, need_qty)
+    add_item(inv, item_name, qty)
+
+    save_data(data)
+    return await ctx.send(f"{recipe['msg']}（{item_name} x{qty}）")
+
+@bot.command(name="craft", aliases=["工匠", "鍛造", "製作"])
+async def craft(ctx, item_name: str = None, qty: int = 1):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    if p.get("life_job") != "工匠":
+        return await ctx.send("↳ 你的生活職業不是「工匠」，無法使用 `!craft`。")
+
+    if not item_name:
+        lines = ["🔨 可製作："]
+        for k in CRAFT_RECIPES.keys():
+            lines.append(f"- {k}")
+        lines.append("另外：工匠也可以用 `!tool` 製作（依你的生活職業）工具。")
+        lines.append("用法：`!craft 物品名 數量`（例如：`!craft 銅錠 2`）")
+        return await ctx.send("\n".join(lines))
+
+    if qty < 1:
+        return await ctx.send("↳ 數量要 >= 1")
+
+    if item_name not in CRAFT_RECIPES:
+        return await ctx.send("↳ 沒有這個圖紙。可以先用 `!craft` 查看清單。")
+
+    recipe = CRAFT_RECIPES[item_name]
+    inv = p.setdefault("inventory", {})
+
+    need_qty = {k: v * qty for k, v in recipe["need"].items()}
+    fuel = recipe.get("fuel") or {}
+    fuel_qty = {k: v * qty for k, v in fuel.items()}
+
+    if not has_materials(inv, need_qty):
+        return await ctx.send("↳ 材料不足。")
+    if fuel_qty and not has_materials(inv, fuel_qty):
+        return await ctx.send("↳ 燃料不足（煤炭不夠）。")
+
+    consume_materials(inv, need_qty)
+    if fuel_qty:
+        consume_materials(inv, fuel_qty)
+
+    add_item(inv, item_name, qty)
+
+    save_data(data)
+    return await ctx.send(f"{recipe['msg']}（{item_name} x{qty}）")
+
+@bot.command(name="mine", aliases=["挖礦"])
+async def mine(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    rule = GATHER_RULES["mine"]
+
+    # 0) 生活職業限制
+    if p.get("life_job") != rule["life_job"]:
+        return await ctx.send(rule["msg"]["fail_job"])
+
+    # 1) 地圖限制
+    loc_name = await require_in_maps(ctx, rule["maps"])
+    if not loc_name:
+        return
+
+    # 2) 工具檢查
+    if not tool_has(p, rule["tool"]):
+        return await ctx.send(rule["msg"]["fail_tool"])
+
+    # 3) AP 檢查與扣除
+    if p.get("ap", 0) < 1:
+        return await ctx.send("⚡ 體力不足！")
+
+    p["ap"] -= 1
+    ap_text = f"(⚡ AP -1，剩餘：{p['ap']}/{p.get('max_ap', 10)})"
+
+    # 4) 扣工具耐久
+    tool_use_one(p, rule["tool"])
+
+    # 5) 依地圖掉落
+    rolls = rule["rolls_by_map"].get(loc_name, [])
+    r = random.random()
+    got = None
+    qty = 1
+    for upper, item_name, qty_range in rolls:
+        if r <= upper:
+            got = item_name
+            if got:
+                qty = random.randint(qty_range[0], qty_range[1])
+            break
+
+    if not got:
+        save_data(data)
+        return await ctx.send(f"⛏️ 你挖了一會兒，但什麼都沒挖到。{ap_text}")
+
+    inv = p.setdefault("inventory", {})
+    add_item(inv, got, qty)
+
+    save_data(data)
+    return await ctx.send(f"⛏️ 你挖到了 **{got}** x{qty}！{ap_text}")
+
+@bot.command(name="fell", aliases=["伐木", "砍樹"])
+async def fell(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    rule = GATHER_RULES["fell"]
+
+    if p.get("life_job") != rule["life_job"]:
+        return await ctx.send(rule["msg"]["fail_job"])
+
+    loc_name = await require_in_maps(ctx, rule["maps"])
+    if not loc_name:
+        return
+
+    if not tool_has(p, rule["tool"]):
+        return await ctx.send(rule["msg"]["fail_tool"])
+
+    if p.get("ap", 0) < 1:
+        return await ctx.send("⚡ 體力不足！")
+
+    p["ap"] -= 1
+    ap_text = f"(⚡ AP -1，剩餘：{p['ap']}/{p.get('max_ap', 10)})"
+
+    tool_use_one(p, rule["tool"])
+
+    rolls = rule["rolls_by_map"].get(loc_name, [])
+    r = random.random()
+    got = None
+    qty = 1
+    for upper, item_name, qty_range in rolls:
+        if r <= upper:
+            got = item_name
+            if got:
+                qty = random.randint(qty_range[0], qty_range[1])
+            break
+
+    if not got:
+        save_data(data)
+        return await ctx.send(f"🪓 你砍了幾下，但沒拿到可用的木料。{ap_text}")
+
+    inv = p.setdefault("inventory", {})
+    add_item(inv, got, qty)
+
+    save_data(data)
+    return await ctx.send(f"🪓 你獲得了 **{got}** x{qty}！{ap_text}")
+
+@bot.command(name="farm", aliases=["耕作", "種田"])
+async def farm(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    rule = GATHER_RULES["farm"]
+
+    if p.get("life_job") != rule["life_job"]:
+        return await ctx.send(rule["msg"]["fail_job"])
+
+    loc_name = await require_in_maps(ctx, rule["maps"])
+    if not loc_name:
+        return
+
+    if not tool_has(p, rule["tool"]):
+        return await ctx.send(rule["msg"]["fail_tool"])
+
+    if p.get("ap", 0) < 1:
+        return await ctx.send("⚡ 體力不足！")
+
+    p["ap"] -= 1
+    ap_text = f"(⚡ AP -1，剩餘：{p['ap']}/{p.get('max_ap', 10)})"
+
+    tool_use_one(p, rule["tool"])
+
+    rolls = rule["rolls_by_map"].get(loc_name, [])
+    r = random.random()
+    got = None
+    qty = 1
+    for upper, item_name, qty_range in rolls:
+        if r <= upper:
+            got = item_name
+            if got:
+                qty = random.randint(qty_range[0], qty_range[1])
+            break
+
+    if not got:
+        save_data(data)
+        return await ctx.send(f"🌾 你忙了一陣子，但收成不佳。{ap_text}")
+
+    inv = p.setdefault("inventory", {})
+    add_item(inv, got, qty)
+
+    save_data(data)
+    return await ctx.send(f"🌾 你收成了 **{got}** x{qty}！{ap_text}")
+
+@bot.command(name="fish", aliases=["釣魚"])
+async def fish(ctx):
+    data, p = await fetch_player(ctx)
+    if not p:
+        return
+
+    rule = GATHER_RULES["fish"]
+
+    if p.get("life_job") != rule["life_job"]:
+        return await ctx.send(rule["msg"]["fail_job"])
+
+    loc_name = await require_in_maps(ctx, rule["maps"])
+    if not loc_name:
+        return
+
+    if not tool_has(p, rule["tool"]):
+        return await ctx.send(rule["msg"]["fail_tool"])
+
+    if p.get("ap", 0) < 1:
+        return await ctx.send("⚡ 體力不足！")
+
+    p["ap"] -= 1
+    ap_text = f"(⚡ AP -1，剩餘：{p['ap']}/{p.get('max_ap', 10)})"
+
+    tool_use_one(p, rule["tool"])
+
+    rolls = rule["rolls_by_map"].get(loc_name, [])
+    r = random.random()
+    got = None
+    qty = 1
+    for upper, item_name, qty_range in rolls:
+        if r <= upper:
+            got = item_name
+            if got:
+                qty = random.randint(qty_range[0], qty_range[1])
+            break
+
+    if not got:
+        save_data(data)
+        return await ctx.send(f"🎣 你等了很久，但魚不上鉤。{ap_text}")
+
+    inv = p.setdefault("inventory", {})
+    add_item(inv, got, qty)
+
+    save_data(data)
+    return await ctx.send(f"🎣 你釣到了 **{got}** x{qty}！{ap_text}")
+
+
+bot.run(os.environ.get('DISCORD_TOKEN'))
