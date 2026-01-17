@@ -1,7 +1,7 @@
 import discord
 from discord.ext import commands
 
-from data.data import load_data, fetch_player
+from data.data import load_data
 from data.jobs import JOBS
 from shop_engine import SHOP_DATA
 from create_engine import RollProcessView
@@ -38,11 +38,11 @@ class CreateCog(commands.Cog):
     @commands.command(name="create", aliases=["創造角色"])
     async def create(self, ctx):
         if str(ctx.author.id) in load_data():
-            return await ctx.send("❌ 已有角色。")
+            return await ctx.send("❌ 你已擁有角色。")
 
         view = discord.ui.View()
         view.add_item(JobSelect())
-        await ctx.send("🔮 選擇職業：", view=view)
+        await ctx.send("🔮 請選擇你的職業：", view=view)
 
 async def setup(bot):
   await bot.add_cog(CreateCog(bot))

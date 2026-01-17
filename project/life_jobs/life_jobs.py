@@ -4,6 +4,7 @@ import datetime as dt
 from life_jobs.tools import ensure_tools, TOOL_DEFS
 from data.data import now_utc, parse_dt_utc, load_data, save_data
 
+
 LIFE_JOBS = {
     "採集者": {
         "emoji": "🌿",

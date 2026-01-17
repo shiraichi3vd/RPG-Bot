@@ -1,6 +1,7 @@
 import datetime as dt
 from data.data import now_utc
 
+
 # --- AP自動回復 ---
 AP_RECOVER_MINUTES = 10  # 每幾分鐘回復 1 AP
 AP_MAX_DEFAULT = 10

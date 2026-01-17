@@ -3,6 +3,7 @@ import os
 import datetime as dt
 
 from data.items import ITEM_CATEGORY 
+from data.player_schema import ensure_player_schema
 
 DATA_FILE = "players.json"
 
@@ -89,13 +90,16 @@ def parse_dt_utc(s: str | None) -> dt.datetime | None:
     return d.astimezone(dt.timezone.utc)
 
 
-async def fetch_player(ctx, *, need_player: bool = True):
+async def fetch_player(ctx):
     data = load_data()
     p = data.get(str(ctx.author.id))
 
-    if need_player and not p:
-        await ctx.send("❌ 你還沒有角色，請使用 `!create` / `!創造角色`。")
-        return None, None
+    if not p:
+        await ctx.send("❌ 找不到角色資料，請先創建角色。")
+        return data, None
+
+    # ⭐ 關鍵：永遠在這裡補 schema
+    ensure_player_schema(p)
 
     return data, p
 

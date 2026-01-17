@@ -2,12 +2,15 @@ import discord
 import random
 import datetime as dt
 
-from data.map_data import LOCATION_DATA
+from data.map_data import DEST_CHANNELS
 from life_jobs.life_jobs import LIFE_JOBS
 from data.items import apply_item_effect
 from life_jobs.tools import add_item
 from data.data import BASE_EXP, EXP_GROWTH
 from data.growth_data import GROWTH_DATA
+from data.combat_calc import recalc_combat
+from data.map_data import LOCATION_DATA
+
 
 def roll_from_table(table):
   r = random.random()
@@ -72,9 +75,12 @@ def run_gather(*, player, rule, location, use_tool_fn):
   }
 
 
-def get_map_from_channel(channel_name: str, location_data: dict) -> str | None:
-  """從頻道名稱判定目前是哪張地圖（用 LOCATION_DATA 的 key 做 contains 判定）"""
-  return next((k for k in location_data.keys() if k in channel_name), None)
+def get_map_from_channel(channel_id: int, dest_channels: dict) -> str | None:
+    for map_name, ch_id in dest_channels.items():
+        if channel_id == ch_id:
+            return map_name
+    return None
+
 
 
 def need_tool_for_life_job(life_job: str) -> str | None:
@@ -82,21 +88,27 @@ def need_tool_for_life_job(life_job: str) -> str | None:
   return info["tool"] if info else None
 
 
-async def require_in_maps(ctx, allowed_maps: list[str]) -> str | None:
-  """
-  限制指令只能在某些地圖頻道使用
-  回傳: loc_name（成功），或 None（失敗已回覆訊息）
-  """
-  loc_name = get_map_from_channel(ctx.channel.name, LOCATION_DATA)
-  if not loc_name:
-    await ctx.send("🌍 這個頻道不是地圖頻道，無法在此使用該指令。")
-    return None
+async def require_in_maps(ctx, allowed_maps: list[str], *, map_type: str | None = None):
+    loc_name = get_map_from_channel(ctx.channel.id, DEST_CHANNELS)
+    if not loc_name:
+        await ctx.send("🌍 這個頻道不是地圖頻道。")
+        return None
 
-  if loc_name not in allowed_maps:
-    await ctx.send(f"🚫 這裡不能使用該指令。\n請前往：**{' / '.join(allowed_maps)}**")
-    return None
+    if loc_name not in allowed_maps:
+        await ctx.send(
+            f"⛔ 這裡不能使用該指令。\n"
+            f"請前往：**{' / '.join(allowed_maps)}**"
+        )
+        return None
 
-  return loc_name
+    if map_type:
+        loc = LOCATION_DATA.get(loc_name)
+        if not loc or loc.get("type") != map_type:
+            await ctx.send(f"⛔ 這裡不是可用的{map_type}地區。")
+            return None
+
+    return loc_name
+
 
 def grant_exp(p: dict, gained: int) -> list[tuple[dict, dict]]:
   """
@@ -119,31 +131,48 @@ def grant_exp(p: dict, gained: int) -> list[tuple[dict, dict]]:
 
   return level_ups
 
+
+
 def apply_level_up(p: dict) -> str:
-  job = p["job"]
-  g = GROWTH_DATA[job]
+    job = p["job"]
+    g = GROWTH_DATA[job]
 
+    # ===== 1️⃣ 等級提升 =====
+    p["level"] += 1
 
-  p["level"] += 1
+    abilities = p["abilities"]
 
-  # 主屬性每級 +1
-  pri = g["pri"]
-  p["stats"][pri] = p["stats"].get(pri, 0) + 1
+    # ===== 2️⃣ 主屬性：每級 +1 =====
+    pri = g["pri"]
+    abilities[pri] = abilities.get(pri, 0) + 1
 
-  # 副屬性每 2 級 +1（例：2,4,6...）
-  if p["level"] % 2 == 0:
-      sec = g["sec"]
-      p["stats"][sec] = p["stats"].get(sec, 0) + 1
+    # ===== 3️⃣ 副屬性：每 2 級 +1 =====
+    if p["level"] % 2 == 0:
+        sec = g["sec"]
+        abilities[sec] = abilities.get(sec, 0) + 1
 
-  # HP/MP 上限用比例增加（四捨五入）
-  p["max_hp"] = max(1, int(round(p["max_hp"] * (1 + g["hp"]))))
-  p["max_mp"] = max(0, int(round(p["max_mp"] * (1 + g["mp"]))))
+    # ===== 4️⃣ HP / MP 上限成長（比例）=====
+    limits = p["limits"]
+    resources = p["resources"]
 
-  # 你想要：升級直接回滿
-  p["hp"] = p["max_hp"]
-  p["mp"] = p["max_mp"]
+    limits["max_hp"] = max(1, int(round(limits["max_hp"] * (1 + g["hp"]))))
+    limits["max_mp"] = max(0, int(round(limits["max_mp"] * (1 + g["mp"]))))
 
-  return f"⬆️ 升級！現在 Lv.{p['level']}（{pri}+1" + (f"，{g['sec']}+1" if p["level"] % 2 == 0 else "") + "）"
+    # 升級回滿
+    resources["hp"] = limits["max_hp"]
+    resources["mp"] = limits["max_mp"]
+
+    # ===== 5️⃣ 最後才重算戰鬥數值（只一次）=====
+    recalc_combat(p)
+
+    # ===== 6️⃣ 回傳升級訊息 =====
+    msg = f"⬆️ 升級！現在 Lv.{p['level']}（{pri}+1"
+    if p["level"] % 2 == 0:
+        msg += f"，{g['sec']}+1"
+    msg += "）"
+
+    return msg
+
 
 def snapshot_player(p: dict) -> dict:
   """

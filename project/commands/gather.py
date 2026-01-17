@@ -14,6 +14,10 @@ from gather_rules import GATHER_RULES
 from life_jobs.tools import tool_has, tool_use_one, add_item
 from life_jobs.recipes import COOK_RECIPES, BREW_RECIPES, CRAFT_RECIPES
 from data.monsters import MONSTERS
+from explore_event_engine import pick_explore_event, run_explore_event
+from story_event_engine import can_trigger_story_event, run_story_node
+from data.story_events import STORY_EVENTS
+
 
 
 def spawn_monster(name: str) -> dict:
@@ -28,7 +32,8 @@ class Gather(commands.Cog):
         self.bot = bot
 
     # =====================
-    # 探索
+    # 探索（世界互動入口）
+    # TODO: 未來會移至 explore.py
     # =====================
     @commands.command(name="explore", aliases=["探索"])
     async def explore(self, ctx):
@@ -36,20 +41,43 @@ class Gather(commands.Cog):
         if not p:
             return
 
-        loc_name = await require_in_maps(ctx, ["哨所外圍", "中央平原"])
+        # === 取得目前地圖（只允許探索地圖）===
+        loc_name = await require_in_maps(
+            ctx,
+            ["哨所外圍", "中央平原"],
+            map_type="explore"
+        )
         if not loc_name:
             return
 
+
+        # =================================================
+        # ① 故事事件優先判定（只要命中就直接結束）
+        # =================================================
+        for event_id, event in STORY_EVENTS.items():
+            if can_trigger_story_event(p, event, loc_name):
+                print("DEBUG trigger story event =", event_id)
+                await run_story_node(ctx, p, event_id, event["start"])
+                save_data(data)
+                return
+
+
+        # =================================================
+        # ② 一般探索流程
+        # =================================================
         loc = LOCATION_DATA[loc_name]
 
         if p["ap"] < 1:
             return await ctx.send("⚡ 體力不足！")
 
+        # 先扣 AP（探索本身的成本）
         p["ap"] -= 1
-        ap_info = f"（⚡ AP -1，剩餘：{p['ap']}/10）"
-        monster_names = loc.get("monsters", [])
+        ap_info = f"（⚡ AP -1，剩餘：{p['ap']}/{p.get('max_ap', 10)}）"
 
+        monster_names = loc.get("monsters", [])
         rand = random.random()
+
+        exploration_happened = False  # ⭐ 關鍵旗標
 
         # === BOSS ===
         if rand < 0.05:
@@ -57,15 +85,20 @@ class Gather(commands.Cog):
                 n for n in monster_names
                 if MONSTERS.get(n, {}).get("is_boss")
             ]
-
             if bosses:
                 mob = spawn_monster(random.choice(bosses))
                 win, logs, s_embed = await auto_battle(ctx, p, mob)
                 await ctx.send(f"⚠️ **遭遇強敵：{mob['name']}！**{ap_info}")
                 if s_embed:
                     await ctx.send(embed=s_embed)
-                save_data(data)
-                return
+                exploration_happened = True
+
+        # === 探索事件（10%）===
+        elif rand < 0.10:
+            event = pick_explore_event(loc_name)
+            if event:
+                await run_explore_event(ctx, p, event)
+                exploration_happened = True
 
         # === 一般戰鬥 ===
         elif rand < 0.4:
@@ -76,41 +109,44 @@ class Gather(commands.Cog):
                 await ctx.send(f"⚔️ **遭遇魔物：{mob['name']}**{ap_info}")
                 if s_embed:
                     await ctx.send(embed=s_embed)
-                save_data(data)
-                return
+                exploration_happened = True
 
         # === 撿道具 ===
         elif rand < 0.9:
             it, _ = random.choice(loc["items"])
-            p.setdefault("inventory", {})
-            p["inventory"][it] = p["inventory"].get(it, 0) + 1
+            inv = p.setdefault("inventory", {})
+            inv[it] = inv.get(it, 0) + 1
             await ctx.send(f"🌿 找到了 **{it} x1**！{ap_info}")
-            save_data(data)
-            return
+            exploration_happened = True
 
         # === 空手 ===
         else:
             await ctx.send(f"🍃 {random.choice(loc['empty_msg'])}{ap_info}")
-            save_data(data)
-            return
+            exploration_happened = True
 
-
-        # 解鎖判定
-        if loc_name in UNLOCK_RULES:
+        # =================================================
+        # ③ 探索後處理（一定會執行）
+        # =================================================
+        if exploration_happened and loc_name in UNLOCK_RULES:
             p.setdefault("explore_counts", {})
             p.setdefault("unlocks", {})
 
             p["explore_counts"][loc_name] = p["explore_counts"].get(loc_name, 0) + 1
             rule = UNLOCK_RULES[loc_name]
 
-            if not p["unlocks"].get(rule["unlock"]) and p["explore_counts"][loc_name] >= rule["need"]:
+            if (
+                not p["unlocks"].get(rule["unlock"])
+                and p["explore_counts"][loc_name] >= rule["need"]
+            ):
                 p["unlocks"][rule["unlock"]] = True
 
+                # 身分組解鎖
                 if ctx.guild and rule["unlock"] in UNLOCK_ROLES:
                     role = ctx.guild.get_role(UNLOCK_ROLES[rule["unlock"]])
                     if role:
                         await ctx.author.add_roles(role)
 
+                # 頻道提示
                 if rule["unlock"] in DEST_CHANNELS:
                     await ctx.send(
                         f"🎉 **新地圖已解鎖：{rule['unlock']}！**\n"
@@ -118,6 +154,7 @@ class Gather(commands.Cog):
                     )
 
         save_data(data)
+
 
     # =====================
     # 廚師 / 藥師 / 工匠
