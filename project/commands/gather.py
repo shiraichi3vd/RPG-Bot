@@ -18,6 +18,7 @@ from explore_event_engine import pick_explore_event, run_explore_event
 from story_event_engine import can_trigger_story_event, run_story_node
 from data.story_events import STORY_EVENTS
 
+print("DEBUG require_in_maps from:", require_in_maps.__code__.co_filename)
 
 
 def spawn_monster(name: str) -> dict:

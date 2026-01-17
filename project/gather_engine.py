@@ -2,14 +2,13 @@ import discord
 import random
 import datetime as dt
 
-from data.map_data import DEST_CHANNELS
 from life_jobs.life_jobs import LIFE_JOBS
 from data.items import apply_item_effect
 from life_jobs.tools import add_item
 from data.data import BASE_EXP, EXP_GROWTH
 from data.growth_data import GROWTH_DATA
 from data.combat_calc import recalc_combat
-from data.map_data import LOCATION_DATA
+from data.map_data import get_map_from_channel
 
 
 def roll_from_table(table):
@@ -75,21 +74,22 @@ def run_gather(*, player, rule, location, use_tool_fn):
   }
 
 
-def get_map_from_channel(channel_id: int, dest_channels: dict) -> str | None:
-    for map_name, ch_id in dest_channels.items():
-        if channel_id == ch_id:
-            return map_name
-    return None
-
-
-
 def need_tool_for_life_job(life_job: str) -> str | None:
   info = LIFE_JOBS.get(life_job)
   return info["tool"] if info else None
 
 
-async def require_in_maps(ctx, allowed_maps: list[str], *, map_type: str | None = None):
-    loc_name = get_map_from_channel(ctx.channel.id, DEST_CHANNELS)
+async def require_in_maps(ctx, allowed_maps: list[str]) -> str | None:
+    loc_name = get_map_from_channel(ctx.channel.id)
+
+    print(
+        f"[MAP DEBUG] "
+        f"id={ctx.channel.id} "
+        f"name={ctx.channel.name} "
+        f"loc={loc_name} "
+        f"allowed={allowed_maps}"
+    )
+
     if not loc_name:
         await ctx.send("🌍 這個頻道不是地圖頻道。")
         return None
@@ -100,12 +100,6 @@ async def require_in_maps(ctx, allowed_maps: list[str], *, map_type: str | None 
             f"請前往：**{' / '.join(allowed_maps)}**"
         )
         return None
-
-    if map_type:
-        loc = LOCATION_DATA.get(loc_name)
-        if not loc or loc.get("type") != map_type:
-            await ctx.send(f"⛔ 這裡不是可用的{map_type}地區。")
-            return None
 
     return loc_name
 

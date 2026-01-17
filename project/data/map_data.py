@@ -41,6 +41,14 @@ DEST_CHANNELS = {
     "埃瑟里亞": 1458747626735272050,
 }
 
+MAP_CHANNELS: dict[int, str] = {
+    1458709809724395592: "斷木哨所",
+    1458710303637242051: "哨所外圍",
+    1458746932364050474: "中央平原",
+    1458747626735272050: "埃瑟里亞",
+}
+
+
 # ===== 地圖別名 =====
 DEST_ALIASES = {
     "哨所": "斷木哨所",
@@ -71,3 +79,7 @@ UNLOCK_ROLES = {
 
 def ch_link(ch_id: int) -> str:
     return f"<#{ch_id}>"
+
+def get_map_from_channel(channel_id: int) -> str | None:
+    return MAP_CHANNELS.get(channel_id)
+
